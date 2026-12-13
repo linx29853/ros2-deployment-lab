@@ -1,4 +1,4 @@
-# ROS 2 Deployment Lab
+# ROS 2 Deployment
 
 用 ROS 2 Humble 和 Python 从零搭建机械臂观测、推理和执行三个节点，研究推理速度跟不上观测频率时的数据积压。当前版本使用模拟数据，执行端只打印动作，无需机械臂或 GPU。
 
