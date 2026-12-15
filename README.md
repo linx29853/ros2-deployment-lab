@@ -10,7 +10,7 @@
 | inference_node | 收到状态 | 将各维乘以 0.5，向 /action 发布结果 |
 | execution_node | 收到动作 | 打印目标值 |
 
-两个话题使用 std_msgs/msg/Float32MultiArray。输入 [10, 20, 30, 40, 50, 60] 时，预期输出 [5, 10, 15, 20, 25, 30]。
+第一版两个话题使用 std_msgs/msg/Float32MultiArray。输入 [10, 20, 30, 40, 50, 60] 时，预期输出 [5, 10, 15, 20, 25, 30]。
 
 在同机三个独立进程中使用 Fast DDS 共享内存测试，推理端收到 115 条观测，执行端收到 115 条动作，数值全部符合预期。固定输入只能验证数值和接收计数，逐帧丢失和延迟需要另测。
 
@@ -50,8 +50,14 @@ ros2 topic hz /action
 - 单独的缓存实验中，连续发布编号 1 到 15 后再调度订阅回调，KEEP_LAST 深度 10 读到 6 到 15，深度 1 只读到 15。
 - 若接口生成提示缺少 em 或 numpy，检查报错中的 Python 路径。退出 Conda 后用 colcon build --cmake-clean-cache --cmake-args -DPython3_EXECUTABLE=/usr/bin/python3 重新配置。
 
-## 下一步
+## 观测队列实验 · 2026-12-15
 
-[RobotObservation.msg](src/robot_interfaces/msg/RobotObservation.msg) 已可构建和导入，尚未接入节点。下一步让观测携带序号和时间戳，模拟 100 ms 推理，比较深度 1、10、100 时的跳帧数、观测年龄和动作输出频率。后续再研究动作块衔接。
+当前 /observation/state 使用 [RobotObservation](src/robot_interfaces/msg/RobotObservation.msg) 携带序号、采集时间和六维状态，/action 仍使用 Float32MultiArray。
+
+在 30 Hz 输入和 100 ms 模拟推理下，订阅深度从 10 降到 1 时，回调入口的观测年龄中位数从 316.98 ms 降到 15.33 ms，处理频率均约 9.9 Hz。减少积压能让模型看到更新的状态，无法提高模型本身的吞吐量。
+
+[复现实验和完整结果](EXPERIMENT.md) · [逐帧记录](bench/frames.csv)
+
+下一步研究动作缓冲区和独立定时执行。
 
 相关项目：[SO-ARM101 ACT](https://github.com/linx29853/soarm101-act)。本仓库独立记录通信与调度实验。
