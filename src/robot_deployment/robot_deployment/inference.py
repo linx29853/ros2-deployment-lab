@@ -1,43 +1,45 @@
 import rclpy
 from rclpy.node import Node
-from std_msgs.msg import Float32MultiArray
-from rclpy.time import Time
 from robot_interfaces.msg import RobotObservation
-from time import perf_counter, sleep
+from robot_interfaces.srv import PredictAction
 
 class InferenceNode (Node):
     def __init__(self):
         super().__init__('inference_node')
-        self.delay = self.declare_parameter("delay_ms", 0.0).value / 1000
-        depth = self.declare_parameter("depth", 10).value
-        self.publisher_ = self.create_publisher(Float32MultiArray, '/action', 10)
         self.subscription = self.create_subscription(
-            RobotObservation,
+            RobotObservation, 
             '/observation/state',
-            self.observation_callback,
-            depth
+            self.observation_callback, 
+            10
         )
+        self.client = self.create_client(
+            PredictAction,
+            '/predict_action'
+        )
+        self.latest_observation = None
 
     def observation_callback(self, msg):
-        current_time = self.get_clock().now()
-        duration = current_time - Time.from_msg(msg.timestamp)
-        latency_ms = duration.nanoseconds / 1e6
-
-        start = perf_counter()
-        action = self.predict(msg.state)
-        end = perf_counter()
-        finish_time = self.get_clock().now()
-
-        inference_time_ms = (end - start) * 1000
-        delay_ms = (finish_time - Time.from_msg(msg.timestamp)).nanoseconds / 1e6
-        self.publisher_.publish(Float32MultiArray(data=action))
-        self.get_logger().info(f'Frame: {msg.sequence_id} | Age: {latency_ms:.2f} ms | Inference: {inference_time_ms:.2f} ms | Total: {delay_ms:.2f} ms')
+        self.latest_observation = msg
 
     def predict(self, state):
-        if self.delay > 0:
-            sleep(self.delay)
         action = [s * 0.5 for s in state]
         return action
+
+    def predict_callback(self, request, response):
+    # 1. 将请求编号写入响应
+        response.request_id = request.request_id
+    # 2. 判断当前是否已有观测数据,如果没有，返回无法响应,如果有，获取最新观测的帧编号
+        if not self.latest_observation:
+            response.success = False
+            self.get_logger().warn('No observation data available for prediction.')
+            return response
+        else:
+            response.observation_id = self.latest_observation.sequence_id
+            action = self.predict(self.latest_observation.state)
+            response.actions = action
+            response.success = True
+            self.get_logger().info(f'Predicted action for request {request.request_id}: {action}')
+            return response
 
 def main():
     rclpy.init()

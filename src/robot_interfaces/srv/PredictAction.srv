@@ -1,0 +1,8 @@
+# Request
+uint64 request_id
+---
+# Response
+bool success
+uint64 request_id
+uint64 observation_id
+float32[] actions
