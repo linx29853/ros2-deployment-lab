@@ -1,49 +1,62 @@
+import time
+
 import rclpy
+from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
+from rclpy.executors import ExternalShutdownException, MultiThreadedExecutor
 from rclpy.node import Node
 from robot_interfaces.msg import RobotObservation
 from robot_interfaces.srv import PredictAction
 
-class InferenceNode (Node):
+
+class InferenceNode(Node):
     def __init__(self):
         super().__init__('inference_node')
-        self.subscription = self.create_subscription(
-            RobotObservation, 
-            '/observation/state',
-            self.observation_callback, 
-            10
-        )
-        self.client = self.create_client(
-            PredictAction,
-            '/predict_action'
-        )
+        self.delay_ms = self.declare_parameter('delay_ms', 100.0).value
+        self.chunk_size = self.declare_parameter('chunk_size', 10).value
+        if self.chunk_size < 1 or self.delay_ms < 0:
+            raise ValueError('Invalid chunk size or delay')
+        self.obs_group = MutuallyExclusiveCallbackGroup()
+        self.infer_group = MutuallyExclusiveCallbackGroup()
         self.latest_observation = None
+        self.subscription = self.create_subscription(
+            RobotObservation, '/observation/state', self.observation_callback, 1,
+            callback_group=self.obs_group)
+        self.service = self.create_service(
+            PredictAction, '/predict_action', self.predict_callback,
+            callback_group=self.infer_group)
 
     def observation_callback(self, msg):
         self.latest_observation = msg
 
     def predict(self, state):
-        action = [s * 0.5 for s in state]
-        return action
+        # Simulate a trajectory from the observation toward half its value.
+        time.sleep(self.delay_ms / 1000)
+        return [[s * (1 - 0.5 * step / self.chunk_size) for s in state]
+                for step in range(1, self.chunk_size + 1)]
 
     def predict_callback(self, request, response):
-    # 1. 将请求编号写入响应
         response.request_id = request.request_id
-    # 2. 判断当前是否已有观测数据,如果没有，返回无法响应,如果有，获取最新观测的帧编号
-        if not self.latest_observation:
-            response.success = False
-            self.get_logger().warn('No observation data available for prediction.')
+        # The subscriber replaces messages and never mutates this snapshot.
+        obs = self.latest_observation
+        if obs is None:
             return response
-        else:
-            response.observation_id = self.latest_observation.sequence_id
-            action = self.predict(self.latest_observation.state)
-            response.actions = action
-            response.success = True
-            self.get_logger().info(f'Predicted action for request {request.request_id}: {action}')
-            return response
+        response.observation_id = obs.sequence_id
+        chunk = self.predict(obs.state)
+        response.actions = [value for step in chunk for value in step]
+        response.success = True
+        return response
+
 
 def main():
     rclpy.init()
     node = InferenceNode()
-    rclpy.spin(node)
-    node.destroy_node()
-    rclpy.shutdown()
+    executor = MultiThreadedExecutor(num_threads=2)
+    executor.add_node(node)
+    try:
+        executor.spin()
+    except (KeyboardInterrupt, ExternalShutdownException):
+        pass
+    finally:
+        executor.shutdown()
+        node.destroy_node()
+        rclpy.try_shutdown()

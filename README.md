@@ -1,6 +1,80 @@
-# ROS 2 Deployment
+# ROS 2 Deployment Lab
 
-用 ROS 2 Humble 和 Python 从零搭建机械臂观测、推理和执行三个节点，研究推理速度跟不上观测频率时的数据积压。当前版本使用模拟数据，执行端只打印动作，无需机械臂或 GPU。
+## Phase 1 — Asynchronous Inference and Action Scheduling
+
+How can a robot keep consuming actions when a single prediction takes several control cycles? This ROS 2 Humble lab separates observation, prediction and execution into three Python nodes. All tests use simulated CPU workloads. The executor records actions in memory and sends no hardware commands.
+
+### Architecture
+
+```mermaid
+flowchart TD
+    A[Observation node] -->|30 Hz topic| B[Latest observation]
+    B -->|Snapshot| C[Inference service]
+    C -->|Action chunk| D[FIFO buffer]
+    D --> E[Execution timer]
+    E --> F{Low buffer and no pending request?}
+    F -->|Yes| G[Async client]
+    G -->|PredictAction| C
+    F -->|No| H[Wait for next tick]
+```
+
+- The subscriber keeps the latest six-joint state. Each prediction holds a reference to its starting frame while new messages arrive.
+- Two worker threads and separate mutually exclusive callback groups allow observation updates during inference and serialize model calls.
+- The client requests a refill before consuming an action. It tracks one pending request, times out after two seconds and checks the response ID, shape and available FIFO space.
+- The default service returns 10 six-joint actions after a simulated 100 ms delay. The 50 Hz consumer still uses a threshold of 15. The buffer experiment below explicitly selects 30 actions per response.
+
+### Experiment 1 — Buffer underflow
+
+At 50 Hz, 15 remaining actions cover roughly 300 ms. With a 400 ms delay, requesting at 25 actions instead gave the service about 500 ms to respond.
+
+| Simulated delay | Refill threshold | Actions consumed | Missed cycles |
+|---|---:|---:|---:|
+| 200 ms | 15 | 416 | 0 |
+| 400 ms | 15 | 330 | 66 |
+| 400 ms | 25 | 386 | 0 |
+
+A repeat run recorded 0, 67 and 0 missed cycles respectively, reproducing the same threshold effect.
+
+These are individual nine-second runs with 30 actions per response. Counters come from the final response log and exclude empty ticks before the first action. Timing and counts vary across runs. Zero misses measures buffer availability only. FIFO still retains stale or overlapping predictions.
+
+### Experiment 2 — Callback concurrency
+
+Two clients submitted requests together. At 30 Hz, observation callbacks advanced three frames during each simulated 100 ms prediction.
+
+| Request | Snapshot | Latest frame at completion | Callback duration |
+|---|---:|---:|---:|
+| 1 | 0 | 3 | 100.3 ms |
+| 2 | 3 | 6 | 100.7 ms |
+
+The service callbacks did not overlap. The test checked all 120 returned values against the two starting frames.
+
+### Reproduce
+
+Use Ubuntu 22.04, ROS 2 Humble, Fast DDS and system Python 3.10. Run from the repository root outside Conda. Keep test domains 92, 96 and 97 isolated from other nodes.
+
+```bash
+source /opt/ros/humble/setup.bash
+colcon build --packages-up-to robot_deployment --cmake-args -DPython3_EXECUTABLE=/usr/bin/python3
+source install/setup.bash
+ros2 interface show robot_interfaces/srv/PredictAction
+bash bench/day1.sh
+python3 bench/day2.py
+bash bench/chunks.sh 200.0 15
+bash bench/chunks.sh 400.0 15
+bash bench/chunks.sh 400.0 25
+```
+
+### Roadmap
+
+- [x] Observation topics and custom interfaces
+- [x] Asynchronous prediction and FIFO buffering
+- [x] Concurrent observation updates and serialized inference
+- [ ] Validate fixed-frequency execution at 30 Hz
+- [ ] Align actions with target control steps
+- [ ] Adapt the refill threshold to measured latency
+- [ ] Integrate ACT and π₀.₅
+
+---
 
 ## 第一次实验 · 2026-12-13
 
@@ -14,35 +88,6 @@
 
 在同机三个独立进程中使用 Fast DDS 共享内存测试，推理端收到 115 条观测，执行端收到 115 条动作，数值全部符合预期。固定输入只能验证数值和接收计数，逐帧丢失和延迟需要另测。
 
-## 复现
-
-Ubuntu 22.04、ROS 2 Humble、系统 Python 3.10 和 colcon。在仓库根目录执行。若终端启用了 Conda，先退出该环境。
-
-```bash
-source /opt/ros/humble/setup.bash
-colcon build --symlink-install --cmake-args -DPython3_EXECUTABLE=/usr/bin/python3
-source install/setup.bash
-ros2 interface show robot_interfaces/msg/RobotObservation
-```
-
-在三个终端分别进入仓库根目录并执行下列命令中的一行。各终端使用相同的 ROS_DOMAIN_ID，建议在独立测试域运行，避免与真实控制器共享 /action。
-
-```bash
-source install/setup.bash && ros2 run robot_deployment execution
-source install/setup.bash && ros2 run robot_deployment inference
-source install/setup.bash && ros2 run robot_deployment observation
-```
-
-在第四个终端检查通信。用 Ctrl+C 结束频率测量。
-
-```bash
-source install/setup.bash
-ros2 node list -a
-ros2 topic info /observation/state --verbose
-ros2 topic echo /action --once
-ros2 topic hz /action
-```
-
 ## 实验笔记
 
 - 定时器驱动采集，消息驱动推理。停止观测后，订阅端处理完缓存就会等待下一条消息。
@@ -52,12 +97,12 @@ ros2 topic hz /action
 
 ## 观测队列实验 · 2026-12-15
 
-当前 /observation/state 使用 [RobotObservation](src/robot_interfaces/msg/RobotObservation.msg) 携带序号、采集时间和六维状态，/action 仍使用 Float32MultiArray。
+当时 /observation/state 使用 [RobotObservation](src/robot_interfaces/msg/RobotObservation.msg) 携带序号、采集时间和六维状态，/action 仍使用 Float32MultiArray。
 
 在 30 Hz 输入和 100 ms 模拟推理下，订阅深度从 10 降到 1 时，回调入口的观测年龄中位数从 316.98 ms 降到 15.33 ms，处理频率均约 9.9 Hz。减少积压能让模型看到更新的状态，无法提高模型本身的吞吐量。
 
 [复现实验和完整结果](EXPERIMENT.md) · [逐帧记录](bench/frames.csv)
 
-下一步研究动作缓冲区和独立定时执行。
+以上为历史实验。复现旧版话题管线请使用提交 `b70f164`。
 
 相关项目：[SO-ARM101 ACT](https://github.com/linx29853/soarm101-act)。本仓库独立记录通信与调度实验。

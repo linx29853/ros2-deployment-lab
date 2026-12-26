@@ -1,6 +1,14 @@
+from math import sin
+
 import rclpy
+from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
 from robot_interfaces.msg import RobotObservation
+
+
+def simulated_state(frame):
+    return [10.0 * (j + 1) + sin(frame / 15 + j) for j in range(6)]
+
 
 class ObservationNode(Node):
     def __init__(self):
@@ -18,13 +26,17 @@ class ObservationNode(Node):
         msg = RobotObservation()
         msg.sequence_id = self.sequence_id
         msg.timestamp = self.get_clock().now().to_msg()
-        msg.state = [10., 20., 30., 40., 50., 60.]
+        msg.state = simulated_state(self.sequence_id)
         self.state_publisher.publish(msg)
         self.sequence_id += 1
 
 def main():
     rclpy.init()
-    node=ObservationNode()
-    rclpy.spin(node)
-    node.destroy_node()
-    rclpy.shutdown()
+    node = ObservationNode()
+    try:
+        rclpy.spin(node)
+    except (KeyboardInterrupt, ExternalShutdownException):
+        pass
+    finally:
+        node.destroy_node()
+        rclpy.try_shutdown()
